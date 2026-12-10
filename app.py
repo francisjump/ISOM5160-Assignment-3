@@ -15,7 +15,20 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+PATCH_VERSION = "Patch v1"
 MODEL_NAME = "francisjump/web-attack-detection_finetuned_model_2.0"
+STUDENT_ID = '21343455'
+
+MODEL_CONFIG = {
+    "max_length": 128,  # Match the max_length used during fine-tuning
+    "num_labels": 2,
+    "low_cpu_mem_usage": False,
+}
+
+LABEL_MAP = {
+    0: "Benign",
+    1: "Malicious",
+}
 
 DEMO_REQUESTS = [
     "GET /api/v1/courses?dept=ISOM&term=2026Fall HTTP/1.1",
@@ -25,7 +38,7 @@ DEMO_REQUESTS = [
     "POST /ping HTTP/1.1 | host=8.8.8.8; cat /etc/shadow",
 ]
 
-STUDENT_ID = '21343455'
+
 
 def rule_flags(payload: str) -> list[str]:
     """Deterministic heuristic checks for common web application attack signatures."""
@@ -52,25 +65,46 @@ def rule_flags(payload: str) -> list[str]:
 
 @st.cache_resource
 def load_model():
+    """Load and cache the fine-tuned ModernBERT tokenizer and classifier on CPU.
+
+    Returns:
+        Tuple of (tokenizer, model) configured for evaluation.
+    """
     device = torch.device("cpu")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, num_labels=2)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        MODEL_NAME,
+        num_labels=MODEL_CONFIG["num_labels"],
+        low_cpu_mem_usage=MODEL_CONFIG["low_cpu_mem_usage"],
+    )
     model.to(device)
     model.eval()
     return tokenizer, model
 
 
-def model_score(text: str, tokenizer, model):
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=128, padding=True)
+def model_score(text: str, tokenizer, model) -> tuple[str, float]:
+    """Predict whether an HTTP request or log entry is Benign or Malicious.
+
+    Args:
+        text: Cleaned HTTP request or log-like text.
+        tokenizer: Loaded Hugging Face tokenizer.
+        model: Loaded fine-tuned sequence classification model.
+
+    Returns:
+        Tuple of (predicted_label, confidence_probability).
+    """
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=MODEL_CONFIG["max_length"], padding=True)
     with torch.no_grad():
         logits = model(**inputs).logits
         probs = F.softmax(logits, dim=-1)[0]
     pred_id = int(torch.argmax(probs).item())
-    label = "Malicious" if pred_id == 1 else "Benign"
+    label = LABEL_MAP.get(pred_id, "Unknown")
     return label, float(probs[pred_id].item())
 
 
 def main():
+    """Render the Streamlit web-attack detection interface and run hybrid analysis."""
+    print(f"Application version: {PATCH_VERSION}")
     st.set_page_config(page_title="Web Attack Detection — Fine-Tuned ModernBERT-base", layout="centered")
     st.title("Web Attack Detection — Fine-Tuned ModernBERT-base")
     st.markdown(f"Student ID: {STUDENT_ID}")
@@ -83,9 +117,16 @@ def main():
     use_model = st.checkbox("Also run ModernBERT-base score", value=True)
 
     if st.button("Analyze", type="primary"):
-        if not payload.strip():
+        user_input = payload.strip()
+        if not user_input:
             st.warning("Enter an HTTP request or payload first.")
             return
+        if len(user_input) > 4000:
+            st.caption(
+                f"Input is {len(user_input):,} characters; long text is safely truncated to "
+                f"{MODEL_CONFIG['max_length']} tokens for model scoring."
+            )
+        
         flags = rule_flags(payload.strip())
         st.subheader("Rule flags")
         st.write(flags if flags else ["none"])
@@ -93,15 +134,19 @@ def main():
         st.write(f"**Tip:** {tip}")
 
         if use_model:
-            with st.spinner("Loading model / scoring…"):
-                tokenizer, model = load_model()
-                label, conf = model_score(payload.strip(), tokenizer, model)
-            st.subheader("Model score")
-            if label == "Malicious":
-                st.error(f"**Prediction:** {label} ({conf * 100:.2f}% confidence) — Escalate for human security review.")
-            else:
-                st.success(f"**Prediction:** {label} ({conf * 100:.2f}% confidence) — Appears benign, subject to standard monitoring.")
-
+            try:
+                with st.spinner("Loading model / scoring…"):
+                    tokenizer, model = load_model()
+                    label, conf = model_score(payload.strip(), tokenizer, model)
+                st.subheader("Model score")
+                if label == "Malicious":
+                    st.error(f"**Prediction:** {label} ({conf * 100:.2f}% confidence) — Escalate for human security review.")
+                else:
+                    st.success(f"**Prediction:** {label} ({conf * 100:.2f}% confidence) — Appears benign, subject to standard monitoring.")
+            except Exception as exc:
+                st.error(f"Model loading or inference failed: {exc}")
+            finally:
+                st.info("The process is completed.")
 
 if __name__ == "__main__":
     main()
